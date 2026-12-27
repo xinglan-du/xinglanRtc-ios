@@ -22,6 +22,7 @@ final class CallSession {
     private var peer: RTCPeerConnection?
     private var endpoint: String?
     private var pending = false
+    private var hasNegotiated = false
     private var rejected = false
     private var closed = false
     private var deadline: ContinuousClock.Instant? = .now + .seconds(30)
@@ -127,9 +128,12 @@ final class CallSession {
                         config.sdpSemantics = .unifiedPlan
                         config.iceServers = []
                         peer = Media.factory.peerConnection(with: config, constraints: constraints, delegate: nil)
-                        guard peer != nil else { throw CallError("无法创建媒体连接") }
+                        guard let peer else { throw CallError("无法创建媒体连接") }
                         endpoint = id
-                        phase = "等待首份 Offer"
+                        // 空房间不会下发初始 Offer，拿到端点后即可发布或恢复重连前的轨道。
+                        deadline = nil
+                        ready = true
+                        try await publish(peer, retry: false)
                     case .description(let sdp, let offer):
                         if let peer { try await negotiate(peer, sdp: sdp, offer: offer) }
                     case nil: break
@@ -162,7 +166,7 @@ final class CallSession {
         if offer { try await send(pc, offer: false) }
         pending = false
         deadline = nil
-        ready = true
+        hasNegotiated = true
         (remote, rejected) = media.sync(pc, sdp: sdp)
         try await publish(pc, retry: retry)
     }
@@ -201,7 +205,8 @@ final class CallSession {
         preview = publication.camera ? media.video : nil
         mirror = media.front
         applyControls()
-        if changed {
+        // 首次打开相机失败时，重试可能没有任何媒体行，避免发送空 Offer。
+        if changed && !pc.transceivers.isEmpty {
             phase = "发布协商中"
             try await send(pc, offer: true)
             pending = true
@@ -257,7 +262,8 @@ final class CallSession {
             let names = ["NEW", "CHECKING", "CONNECTED", "COMPLETED", "FAILED", "DISCONNECTED", "CLOSED"]
             let index = pc.iceConnectionState.rawValue
             if names.indices.contains(index) { ice = "ICE " + names[index] }
-            guard ready else { continue }
+            // 首轮协商完成前 ICE 可以一直处于 new，信令超时由独立计时器处理。
+            guard hasNegotiated else { continue }
             switch pc.connectionState {
             case .connected: disconnected = nil
             case .failed, .closed: fail("媒体连接失败"); return
